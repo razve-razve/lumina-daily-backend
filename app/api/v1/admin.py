@@ -189,6 +189,54 @@ async def preview_fallback(user_id: str, branch: str | None = None, x_admin_secr
     return {"branch_that_would_serve": which, "language": lang, "response": resp.model_dump(mode="json")}
 
 
+@router.get("/deps-health")
+async def deps_health(x_admin_secret: str = Header(...)):
+    """Check the external dependencies whose keys get rotated: Redis, Google
+    Places, TimeZoneDB. Returns ok/FAIL per service so a key rotation can be
+    verified. Note: Google Places returns HTTP 200 even with a bad key and
+    signals the real status in the JSON body, so we inspect that field."""
+    _check_secret(x_admin_secret)
+    import time, uuid
+    import httpx
+    from app.config import settings as cfg
+    from app.services.redis_service import redis_setex, redis_get
+    from app.services.timezone_service import resolve_timezone
+
+    out = {}
+
+    # Redis — write then read back
+    try:
+        k = f"deps_health:{int(time.time())}"
+        await redis_setex(k, 30, "ok")
+        v = await redis_get(k)
+        out["redis"] = "ok" if v is not None else "FAIL: no value read back"
+    except Exception as e:
+        out["redis"] = f"FAIL: {type(e).__name__}: {e}"
+
+    # Google Places — inspect data.status (200 even on bad key)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            r = await c.get(
+                "https://maps.googleapis.com/maps/api/place/autocomplete/json",
+                params={"input": "London", "types": "(cities)",
+                        "key": cfg.google_places_api_key, "sessiontoken": str(uuid.uuid4())},
+            )
+            d = r.json()
+        st = d.get("status")
+        out["google_places"] = "ok" if st in ("OK", "ZERO_RESULTS") else f"FAIL: {st} — {d.get('error_message', '')}"
+    except Exception as e:
+        out["google_places"] = f"FAIL: {type(e).__name__}: {e}"
+
+    # TimeZoneDB — resolve_timezone raises on non-OK status
+    try:
+        tz = await resolve_timezone(51.5074, -0.1278, int(time.time()))
+        out["timezonedb"] = f"ok ({tz.get('zone_name')})"
+    except Exception as e:
+        out["timezonedb"] = f"FAIL: {type(e).__name__}: {e}"
+
+    return out
+
+
 @router.get("/test-generate/{user_id}")
 async def test_generate(user_id: str, x_admin_secret: str = Header(...)):
     """Run the full advice generation for one user and return the exact error
