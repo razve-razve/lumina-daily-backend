@@ -81,6 +81,95 @@ async def test_push(x_admin_secret: str = Header(...), user_id: str | None = Non
     return {"status": "done", "apns_url": _apns_base_url(), "results": results}
 
 
+@router.post("/broadcast")
+async def broadcast(
+    x_admin_secret: str = Header(...),
+    dry_run: bool = True,
+    exclude: str | None = None,
+):
+    """One-off farewell broadcast to every user with a device token.
+
+    Localized by the user's language (ru/en/pt). SAFE BY DEFAULT: dry_run=true
+    only reports who WOULD receive which message, sending nothing. Pass
+    ?dry_run=false to actually deliver the pushes. Pass ?exclude=a@x,b@y to skip
+    those users by email (e.g. test accounts).
+    """
+    _check_secret(x_admin_secret)
+    excluded = {e.strip().lower() for e in (exclude or "").split(",") if e.strip()}
+
+    MESSAGES = {
+        "ru": {
+            "title": "Спасибо 💜",
+            "body": "Lumina Daily ставится на паузу. Спасибо, что были с нами и помогали приложению стать лучше. Берегите себя ✨",
+        },
+        "en": {
+            "title": "Thank you 💜",
+            "body": "Lumina Daily is going on pause. Thank you for being with us and helping make it better. Take care ✨",
+        },
+        "pt": {
+            "title": "Obrigado 💜",
+            "body": "O Lumina Daily vai entrar em pausa. Obrigado por estar conosco e ajudar a torná-lo melhor. Cuide-se ✨",
+        },
+    }
+
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(Profile, User)
+            .join(User, Profile.user_id == User.id)
+            .where(Profile.fcm_token.isnot(None))
+        )
+        rows = list(result.all())
+
+    if not rows:
+        return {"status": "no device tokens found"}
+
+    import httpx
+    from app.services.apns_service import _apns_base_url, _make_jwt
+    from app.config import settings as cfg
+
+    results = []
+    skipped = []
+    for profile, user in rows:
+        if user.email and user.email.lower() in excluded:
+            skipped.append(user.email)
+            continue
+        lang = (user.language or "en").lower()[:2]
+        msg = MESSAGES.get(lang, MESSAGES["en"])
+        entry = {
+            "profile_id": str(profile.id),
+            "lang": lang,
+            "token_prefix": profile.fcm_token[:12],
+        }
+        if dry_run:
+            entry["would_send"] = msg
+            results.append(entry)
+            continue
+        try:
+            jwt_token = _make_jwt()
+            url = f"{_apns_base_url()}/3/device/{profile.fcm_token}"
+            headers = {
+                "authorization": f"bearer {jwt_token}",
+                "apns-topic": cfg.apns_bundle_id,
+                "apns-push-type": "alert",
+                "apns-priority": "10",
+            }
+            payload = {"aps": {"alert": {"title": msg["title"], "body": msg["body"]}, "sound": "default"}}
+            async with httpx.AsyncClient(http2=True, timeout=10) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+            entry["apns_status"] = resp.status_code
+            entry["apns_reason"] = resp.text or "OK"
+        except Exception as e:
+            entry["error"] = str(e)
+        results.append(entry)
+
+    return {
+        "status": "dry_run (nothing sent)" if dry_run else "sent",
+        "count": len(results),
+        "skipped": skipped,
+        "results": results,
+    }
+
+
 @router.delete("/clear-advice/{user_id}")
 async def clear_advice(user_id: str, x_admin_secret: str = Header(...)):
     """Delete today's advice for a user (DB + Redis) so it regenerates fresh.
